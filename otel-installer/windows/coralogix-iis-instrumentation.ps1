@@ -83,20 +83,41 @@ if ($PoolAllowlistPath -and -not $Uninstall) {
 $apmPattern = 'dynatrace|oneagent|appdynamics|appd_agent|datadog|new.?relic|elastic.?apm|contrast.?security|application.?insights|status.?monitor|splunk.?otel|instana|signalfx|opentelemetry'
 $startupPattern = '^(?:COR_|CORECLR_|OTEL_|DD_|DT_|NEW_RELIC_|NEWRELIC_|APPDYNAMICS_|ELASTIC_APM_|SPLUNK_|APPLICATIONINSIGHTS_|APPINSIGHTS_|COMPlus_|DOTNET_(?:.*PROFIL|.*DIAGNOSTIC|.*STARTUP|ADDITIONAL_DEPS$|SHARED_STORE$|HOST_PATH$|ROOT|ROLL_FORWARD))'
 $runtimeRoot = Join-Path $env:ProgramFiles 'dotnet\shared'
-$settings = [ordered]@{
-    CORECLR_ENABLE_PROFILING = '1'
-    CORECLR_PROFILER = '{918728DD-259F-4A6A-AC2B-B85E1B658318}'
-    CORECLR_PROFILER_PATH_64 = Join-Path $InstrumentationHome 'win-x64\OpenTelemetry.AutoInstrumentation.Native.dll'
-    DOTNET_STARTUP_HOOKS = Join-Path $InstrumentationHome 'net\OpenTelemetry.AutoInstrumentation.StartupHook.dll'
-    OTEL_DOTNET_AUTO_HOME = $InstrumentationHome
-    OTEL_SERVICE_NAME = ''
-    OTEL_TRACES_EXPORTER = 'otlp'
-    OTEL_METRICS_EXPORTER = 'none'
-    OTEL_LOGS_EXPORTER = 'none'
-    OTEL_DOTNET_AUTO_METRICS_INSTRUMENTATION_ENABLED = 'false'
-    OTEL_DOTNET_AUTO_LOGS_INSTRUMENTATION_ENABLED = 'false'
-    OTEL_EXPORTER_OTLP_ENDPOINT = 'http://127.0.0.1:4318'
-    OTEL_EXPORTER_OTLP_PROTOCOL = 'http/protobuf'
+$frameworkAssemblyHashes = @{
+    'OpenTelemetry.AutoInstrumentation.dll' = 'e5098de9c9e3bc1b0c43eec6275498f0191df09b015b6c92908f4dc5df2aab93'
+    'OpenTelemetry.Instrumentation.AspNet.dll' = 'a437835996f10128a59a7a81c065e50f79c0864d0b5a66ed0b21d316d59ce38d'
+    'OpenTelemetry.Instrumentation.AspNet.TelemetryHttpModule.dll' = '677b6dd70f3bcb3dd56b1bdc7ff693ecba9f9f5260735d330054b0a9177a761f'
+}
+
+function Get-PoolSettings {
+    param([string]$Runtime, [string]$SiteName)
+    $profilerPath = Join-Path $InstrumentationHome 'win-x64\OpenTelemetry.AutoInstrumentation.Native.dll'
+    $profilerId = '{918728DD-259F-4A6A-AC2B-B85E1B658318}'
+    $settings = if ($Runtime -eq 'NetFramework') {
+        [ordered]@{
+            COR_ENABLE_PROFILING = '1'
+            COR_PROFILER = $profilerId
+            COR_PROFILER_PATH_64 = $profilerPath
+        }
+    }
+    else {
+        [ordered]@{
+            CORECLR_ENABLE_PROFILING = '1'
+            CORECLR_PROFILER = $profilerId
+            CORECLR_PROFILER_PATH_64 = $profilerPath
+            DOTNET_STARTUP_HOOKS = Join-Path $InstrumentationHome 'net\OpenTelemetry.AutoInstrumentation.StartupHook.dll'
+        }
+    }
+    $settings['OTEL_DOTNET_AUTO_HOME'] = $InstrumentationHome
+    $settings['OTEL_SERVICE_NAME'] = $SiteName
+    $settings['OTEL_TRACES_EXPORTER'] = 'otlp'
+    $settings['OTEL_METRICS_EXPORTER'] = 'none'
+    $settings['OTEL_LOGS_EXPORTER'] = 'none'
+    $settings['OTEL_DOTNET_AUTO_METRICS_INSTRUMENTATION_ENABLED'] = 'false'
+    $settings['OTEL_DOTNET_AUTO_LOGS_INSTRUMENTATION_ENABLED'] = 'false'
+    $settings['OTEL_EXPORTER_OTLP_ENDPOINT'] = 'http://127.0.0.1:4318'
+    $settings['OTEL_EXPORTER_OTLP_PROTOCOL'] = 'http/protobuf'
+    $settings
 }
 
 function Assert-PinnedRelease {
@@ -166,13 +187,79 @@ function Get-JsonProperty {
     }
 }
 
+function Assert-ClassicAspNetApplication {
+    param($Target, $Handlers)
+    if (-not $PoolAllowlistPath) {
+        throw 'Select classic ASP.NET pools explicitly with -IISAppPools.'
+    }
+    $release = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name Release
+    if ($release -lt 528040) {
+        throw 'Classic ASP.NET instrumentation requires .NET Framework 4.8 or 4.8.1.'
+    }
+
+    $applicationPath = [Environment]::ExpandEnvironmentVariables($Target.PhysicalPath)
+    if ($applicationPath -notmatch '^[A-Za-z]:\\' -or -not (Test-Path -LiteralPath $applicationPath -PathType Container)) {
+        throw 'Requires a local application directory.'
+    }
+    if (-not @($Handlers | Where-Object {
+        $_.GetAttributeValue('type') -match '^System\.Web\.' -and
+        ($_.GetAttributeValue('preCondition') -split '\s*,\s*') -contains 'runtimeVersionv4.0' -and
+        ($_.GetAttributeValue('preCondition') -split '\s*,\s*') -contains 'integratedMode'
+    }).Count) {
+        throw 'The effective handler configuration does not include an Integrated ASP.NET v4 handler.'
+    }
+
+    # Most integrated v4 pools inherit ASP.NET handlers, even when they serve only static files.
+    $webConfigPath = Join-Path $applicationPath 'web.config'
+    $classicConfiguration = $null
+    if (Test-Path -LiteralPath $webConfigPath -PathType Leaf) {
+        $webConfig = [System.Xml.XmlDocument]::new()
+        $readerSettings = [System.Xml.XmlReaderSettings]::new()
+        $readerSettings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+        $reader = [System.Xml.XmlReader]::Create($webConfigPath, $readerSettings)
+        try {
+            $webConfig.Load($reader)
+        }
+        finally {
+            $reader.Dispose()
+        }
+        $classicConfiguration = $webConfig.SelectSingleNode('/configuration/system.web/*[self::compilation or self::httpRuntime or self::pages]')
+    }
+    if ($null -eq $classicConfiguration -and
+        -not @(Get-ChildItem -LiteralPath $applicationPath -File -Filter '*.aspx' | Select-Object -First 1).Count) {
+        throw 'No classic ASP.NET configuration or .aspx page was found in the local application.'
+    }
+
+    $bin = Join-Path $applicationPath 'bin'
+    if (Test-Path -LiteralPath $bin -PathType Container) {
+        foreach ($assembly in Get-ChildItem -LiteralPath $bin -File -Filter '*.dll') {
+            if ($assembly.Name -match $apmPattern -and $assembly.Name -notmatch '^OpenTelemetry\.(?:Api\.dll$|Instrumentation\.)') {
+                throw "The application deploys an existing instrumentation dependency '$($assembly.Name)'."
+            }
+        }
+    }
+
+    # Upstream's installation module prepares the GAC. This task never changes the GAC or resets IIS.
+    foreach ($assembly in $frameworkAssemblyHashes.GetEnumerator()) {
+        $source = Join-Path $InstrumentationHome "netfx\$($assembly.Key)"
+        $gac = Join-Path $env:windir ("Microsoft.NET\assembly\GAC_MSIL\" + [IO.Path]::GetFileNameWithoutExtension($assembly.Key))
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ine $assembly.Value -or
+            -not (Test-Path -LiteralPath $gac -PathType Container) -or
+            -not @(Get-ChildItem -LiteralPath $gac -Recurse -File -Filter $assembly.Key |
+                Where-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash -ieq $assembly.Value }).Count) {
+            throw 'Prepare the v1.20.0 OpenTelemetry .NET Framework assemblies in the GAC with upstream Install-OpenTelemetryCore.'
+        }
+    }
+}
+
 function Assert-CleanApplication {
     param($Manager, $Target, $OwnedSettings = @())
     $pool = $Target.Pool
     $agentDirectory = $InstrumentationHome.TrimEnd('\') + '\'
-    if ($pool.Enable32BitAppOnWin64 -or $pool.ManagedRuntimeVersion -ne '' -or
+    if ($pool.Enable32BitAppOnWin64 -or $pool.ManagedRuntimeVersion -notin '', 'v4.0' -or
         $pool.ManagedPipelineMode -ne 'Integrated' -or $pool.ProcessModel.MaxProcesses -ne 1) {
-        throw 'Requires an x64 Integrated pool with No Managed Code and one worker process.'
+        throw 'Requires an x64 Integrated pool with No Managed Code or .NET CLR v4.0 and one worker process.'
     }
     if ($pool.ProcessModel.LoadUserProfile) {
         $identity = switch ($pool.ProcessModel.IdentityType) {
@@ -195,14 +282,6 @@ function Assert-CleanApplication {
     }
 
     $configuration = $Manager.GetWebConfiguration($Target.SiteName, $Target.ApplicationPath)
-    $ancm = $configuration.GetSection('system.webServer/aspNetCore')
-    $dotnetPath = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
-    if ($ancm.GetAttributeValue('hostingModel') -ne 'InProcess' -or
-        [Environment]::ExpandEnvironmentVariables([string]$ancm.GetAttributeValue('processPath')) -notin
-            @('dotnet', 'dotnet.exe', $dotnetPath)) {
-        throw 'Requires effective in-process ANCM configuration that launches the shared dotnet host.'
-    }
-    Assert-CleanNames (Get-VariableNames ($ancm.GetCollection('environmentVariables'))) 'effective ANCM configuration'
     $poolVariables = $pool.GetCollection('environmentVariables')
     $foreignVariables = foreach ($variable in $poolVariables) {
         $name = [string]$variable.GetAttributeValue('name')
@@ -212,58 +291,77 @@ function Assert-CleanApplication {
     }
     Assert-CleanNames $foreignVariables "pool '$($pool.Name)'"
     $handlers = $configuration.GetSection('system.webServer/handlers').GetCollection()
-    if (-not @($handlers | Where-Object { ($_.GetAttributeValue('modules') -split '\s*,\s*') -contains 'AspNetCoreModuleV2' }).Count) {
-        throw 'The effective handler configuration does not use AspNetCoreModuleV2.'
+    $framework = $pool.ManagedRuntimeVersion -eq 'v4.0'
+    $ancmHandlers = @($handlers | Where-Object { ($_.GetAttributeValue('modules') -split '\s*,\s*') -contains 'AspNetCoreModuleV2' })
+    if ($framework) {
+        if ($ancmHandlers.Count) {
+            throw 'An ASP.NET Core handler cannot use the classic ASP.NET profiler settings.'
+        }
+        Assert-ClassicAspNetApplication $Target $handlers
+    }
+    else {
+        $ancm = $configuration.GetSection('system.webServer/aspNetCore')
+        $dotnetPath = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
+        if ($ancm.GetAttributeValue('hostingModel') -ne 'InProcess' -or
+            [Environment]::ExpandEnvironmentVariables([string]$ancm.GetAttributeValue('processPath')) -notin
+                @('dotnet', 'dotnet.exe', $dotnetPath)) {
+            throw 'Requires effective in-process ANCM configuration that launches the shared dotnet host.'
+        }
+        Assert-CleanNames (Get-VariableNames ($ancm.GetCollection('environmentVariables'))) 'effective ANCM configuration'
+        if (-not $ancmHandlers.Count) {
+            throw 'The effective handler configuration does not use AspNetCoreModuleV2.'
+        }
+
+        if ($ancm.GetAttributeValue('arguments') -notmatch '^\s*(?:"([^"]+\.dll)"|([^\s"]+\.dll))(?:\s|$)') {
+            throw 'The first effective ANCM argument must identify the application DLL.'
+        }
+        $assembly = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+        $physicalPath = [Environment]::ExpandEnvironmentVariables($Target.PhysicalPath)
+        if ($physicalPath -notmatch '^[A-Za-z]:\\') {
+            throw 'Requires a local application directory.'
+        }
+        $applicationRoot = [IO.Path]::GetFullPath($physicalPath).TrimEnd('\') + '\'
+        if (-not [IO.Path]::IsPathRooted($assembly)) {
+            $assembly = Join-Path $applicationRoot $assembly
+        }
+        $assembly = [IO.Path]::GetFullPath($assembly)
+        if (-not $assembly.StartsWith($applicationRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            -not (Test-Path -LiteralPath $assembly -PathType Leaf)) {
+            throw 'The application DLL is missing or outside the IIS application directory.'
+        }
+        $runtimeConfig = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($assembly, 'runtimeconfig.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+        $options = Get-JsonProperty $runtimeConfig 'runtimeOptions'
+        $frameworks = @(
+            Get-JsonProperty $options 'framework'
+            Get-JsonProperty $options 'frameworks'
+        )
+        if ((Get-JsonProperty $options 'tfm') -ne 'net10.0' -or $frameworks.Count -eq 0 -or
+            (Get-JsonProperty $options 'includedFrameworks') -or
+            (Get-JsonProperty $options 'rollForward') -in 'Major', 'LatestMajor' -or
+            (Get-JsonProperty $options 'rollForwardOnNoCandidateFx') -eq 2) {
+            throw 'The runtime config must declare a framework-dependent .NET 10 application.'
+        }
+        foreach ($framework in $frameworks) {
+            if ($framework.name -notin 'Microsoft.NETCore.App', 'Microsoft.AspNetCore.App', 'Microsoft.WindowsDesktop.App' -or
+                $framework.version -notmatch '^10\.0\.\d+$' -or
+                -not @(Get-ChildItem -LiteralPath (Join-Path $runtimeRoot $framework.name) -Directory |
+                    Where-Object { $_.Name -match '^10\.0\.\d+$' -and [version]$_.Name -ge [version]$framework.version }).Count) {
+                throw 'The application must resolve to an installed x64 .NET 10 shared framework.'
+            }
+        }
+        $dependencies = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($assembly, 'deps.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+        $libraries = Get-JsonProperty $dependencies 'libraries'
+        foreach ($library in $libraries.PSObject.Properties.Name) {
+            if ($library -match '^OpenTelemetry\.(?:Api|Instrumentation\.)' -and $library -notmatch '^OpenTelemetry\.Api\.ProviderBuilderExtensions/') {
+                continue
+            }
+            if ($library -match $apmPattern) {
+                throw "The application declares an existing instrumentation dependency '$library'."
+            }
+        }
     }
 
-    if ($ancm.GetAttributeValue('arguments') -notmatch '^\s*(?:"([^"]+\.dll)"|([^\s"]+\.dll))(?:\s|$)') {
-        throw 'The first effective ANCM argument must identify the application DLL.'
-    }
-    $assembly = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
-    $physicalPath = [Environment]::ExpandEnvironmentVariables($Target.PhysicalPath)
-    if ($physicalPath -notmatch '^[A-Za-z]:\\') {
-        throw 'Requires a local application directory.'
-    }
-    $applicationRoot = [IO.Path]::GetFullPath($physicalPath).TrimEnd('\') + '\'
-    if (-not [IO.Path]::IsPathRooted($assembly)) {
-        $assembly = Join-Path $applicationRoot $assembly
-    }
-    $assembly = [IO.Path]::GetFullPath($assembly)
-    if (-not $assembly.StartsWith($applicationRoot, [StringComparison]::OrdinalIgnoreCase) -or
-        -not (Test-Path -LiteralPath $assembly -PathType Leaf)) {
-        throw 'The application DLL is missing or outside the IIS application directory.'
-    }
-    $runtimeConfig = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($assembly, 'runtimeconfig.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
-    $options = Get-JsonProperty $runtimeConfig 'runtimeOptions'
-    $frameworks = @(
-        Get-JsonProperty $options 'framework'
-        Get-JsonProperty $options 'frameworks'
-    )
-    if ((Get-JsonProperty $options 'tfm') -ne 'net10.0' -or $frameworks.Count -eq 0 -or
-        (Get-JsonProperty $options 'includedFrameworks') -or
-        (Get-JsonProperty $options 'rollForward') -in 'Major', 'LatestMajor' -or
-        (Get-JsonProperty $options 'rollForwardOnNoCandidateFx') -eq 2) {
-        throw 'The runtime config must declare a framework-dependent .NET 10 application.'
-    }
-    foreach ($framework in $frameworks) {
-        if ($framework.name -notin 'Microsoft.NETCore.App', 'Microsoft.AspNetCore.App', 'Microsoft.WindowsDesktop.App' -or
-            $framework.version -notmatch '^10\.0\.\d+$' -or
-            -not @(Get-ChildItem -LiteralPath (Join-Path $runtimeRoot $framework.name) -Directory |
-                Where-Object { $_.Name -match '^10\.0\.\d+$' -and [version]$_.Name -ge [version]$framework.version }).Count) {
-            throw 'The application must resolve to an installed x64 .NET 10 shared framework.'
-        }
-    }
-    $dependencies = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($assembly, 'deps.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
-    $libraries = Get-JsonProperty $dependencies 'libraries'
-    foreach ($library in $libraries.PSObject.Properties.Name) {
-        if ($library -match '^OpenTelemetry\.(?:Api|Instrumentation\.)' -and $library -notmatch '^OpenTelemetry\.Api\.ProviderBuilderExtensions/') {
-            continue
-        }
-        if ($library -match $apmPattern) {
-            throw "The application declares an existing instrumentation dependency '$library'."
-        }
-    }
-
+    $profilerSetting = if ($framework) { 'COR_PROFILER_PATH_64' } else { 'CORECLR_PROFILER_PATH_64' }
     foreach ($worker in $pool.WorkerProcesses) {
         if ($worker.State -ne 'Running') {
             if ($OwnedSettings.Count -gt 0) {
@@ -283,16 +381,34 @@ function Assert-CleanApplication {
                 throw 'The worker does not use the x64 IIS executable.'
             }
             foreach ($module in $process.Modules) {
-                if ('CORECLR_PROFILER_PATH_64' -in $OwnedSettings -and 'OTEL_DOTNET_AUTO_HOME' -in $OwnedSettings -and
+                if ($profilerSetting -in $OwnedSettings -and 'OTEL_DOTNET_AUTO_HOME' -in $OwnedSettings -and
                     $module.ModuleName -like 'OpenTelemetry.*' -and
                     $module.FileName.StartsWith($agentDirectory, [StringComparison]::OrdinalIgnoreCase)) {
                     continue
                 }
-                if ($module.ModuleName -match "$apmPattern|profiler" -or $module.ModuleName -eq 'clr.dll') {
+                if ($framework -and $profilerSetting -in $OwnedSettings -and
+                    $module.ModuleName -like 'OpenTelemetry.*' -and
+                    $module.FileName.StartsWith((Join-Path $env:windir 'Microsoft.NET\assembly\'), [StringComparison]::OrdinalIgnoreCase)) {
+                    $packageFiles = @(foreach ($directory in 'netfx', 'netfx\net472') {
+                        $candidate = Join-Path (Join-Path $InstrumentationHome $directory) $module.ModuleName
+                        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
+                    })
+                    if ($packageFiles.Count -gt 0) {
+                        $moduleHash = (Get-FileHash -LiteralPath $module.FileName -Algorithm SHA256).Hash
+                        if (@($packageFiles | Where-Object {
+                            (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash -ieq $moduleHash
+                        }).Count) {
+                            continue
+                        }
+                    }
+                }
+                if ($module.ModuleName -match "$apmPattern|profiler" -or
+                    ($module.ModuleName -eq 'clr.dll' -and (-not $framework -or
+                        $module.FileName -ine (Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\clr.dll')))) {
                     throw "The worker has loaded '$($module.ModuleName)'."
                 }
                 $expectedRuntime = '^' + [regex]::Escape((Join-Path $runtimeRoot 'Microsoft.NETCore.App')) + '\\10\.0\.\d+\\coreclr\.dll$'
-                if ($module.ModuleName -eq 'coreclr.dll' -and $module.FileName -notmatch $expectedRuntime) {
+                if ($module.ModuleName -eq 'coreclr.dll' -and ($framework -or $module.FileName -notmatch $expectedRuntime)) {
                     throw 'The worker has loaded a CoreCLR outside the x64 .NET 10 shared runtime.'
                 }
             }
@@ -370,12 +486,19 @@ function Read-PoolState {
         (Get-StatePath $state.AppPool) -ine $Path -or $state.Phase -notin 'Pending', 'Applied', 'Cleanup') {
         throw "Invalid IIS ownership manifest '$Path'."
     }
+    if (-not $state.PSObject.Properties['Runtime']) {
+        $state | Add-Member -NotePropertyName Runtime -NotePropertyValue 'CoreCLR'
+    }
+    if ($state.Runtime -notin 'CoreCLR', 'NetFramework') {
+        throw "Invalid IIS runtime in ownership manifest '$Path'."
+    }
+    $settings = Get-PoolSettings $state.Runtime $state.SiteName
     $recorded = @($state.Variables.PSObject.Properties)
     if ($recorded.Count -ne $settings.Count) {
         throw "Unexpected number of owned settings in '$Path'."
     }
     foreach ($variable in $recorded) {
-        $expected = if ($variable.Name -eq 'OTEL_SERVICE_NAME') { $state.SiteName } else { $settings[$variable.Name] }
+        $expected = $settings[$variable.Name]
         if ($variable.Name -cnotin $settings.Keys -or $variable.Value -isnot [string] -or $variable.Value -cne $expected) {
             throw "Unexpected owned setting '$($variable.Name)' in '$Path'."
         }
@@ -599,10 +722,12 @@ function Invoke-PoolReconciliation {
             $siteName = if ($targets.Count -eq 1) { $targets[0].SiteName } else { '' }
             $workers = @(foreach ($worker in $pool.WorkerProcesses) { $worker.ProcessId })
             $collection = $pool.GetCollection('environmentVariables')
+            $runtime = if ($pool.ManagedRuntimeVersion -eq 'v4.0') { 'NetFramework' } else { 'CoreCLR' }
+            $settings = Get-PoolSettings $runtime $siteName
             if ($targets.Count -ne 1) {
                 $blocked = 'Requires exactly one IIS application assigned to the pool.'
             }
-            elseif ($state -and ($state.SiteName -cne $siteName -or $state.SiteId -ne $targets[0].SiteId -or
+            elseif ($state -and ($state.Runtime -ne $runtime -or $state.SiteName -cne $siteName -or $state.SiteId -ne $targets[0].SiteId -or
                 $state.ApplicationPath -cne $targets[0].ApplicationPath -or $state.PhysicalPath -cne $targets[0].PhysicalPath)) {
                 $blocked = 'The pool assignment differs from the ownership manifest.'
             }
@@ -654,9 +779,9 @@ function Invoke-PoolReconciliation {
             return New-PoolResult $PoolName $siteName 'Deferred' 'The pool has an active worker. A later run can configure it while idle.' $workers
         }
         if ($null -eq $state) {
-            $settings['OTEL_SERVICE_NAME'] = $siteName
             $state = [pscustomobject]@{
                 SchemaVersion = 1
+                Runtime = $runtime
                 ComputerName = [Environment]::MachineName
                 AppPool = $pool.Name
                 SiteName = $siteName

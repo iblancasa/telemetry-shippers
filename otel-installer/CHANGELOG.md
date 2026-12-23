@@ -5,7 +5,8 @@ All notable changes to the OTel Installer scripts will be documented in this fil
 ## [Unreleased]
 
 ### Added
-- Added opt-in tracing for Python, Java, .NET and Node.js applications hosted by WinSW.
+- The Windows Collector installer can configure and roll back opt-in tracing for Python, Java, .NET and Node.js services hosted by WinSW.
+- Added app-pool instrumentation for explicitly selected classic ASP.NET applications on .NET Framework 4.8 and 4.8.1 with matching OpenTelemetry assemblies in the Global Assembly Cache.
 
 ## [0.2.10] - 2026-12-18
 

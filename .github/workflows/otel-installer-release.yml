@@ -71,13 +71,17 @@ jobs:
 
           source = Path("otel-installer/windows")
           installer = source / "coralogix-otel-collector.ps1"
-          helper = source / "coralogix-iis-instrumentation.ps1"
-          marker = "'__CORALOGIX_IIS_SCRIPT_BASE64__'"
           text = installer.read_text(encoding="utf-8")
-          if text.count(marker) != 1:
-              raise SystemExit("Expected exactly one IIS helper marker in the Windows installer")
-          payload = b64encode(helper.read_bytes()).decode("ascii")
-          Path("dist", installer.name).write_text(text.replace(marker, f"'{payload}'"), encoding="utf-8")
+          helpers = {
+              "'__CORALOGIX_IIS_SCRIPT_BASE64__'": "coralogix-iis-instrumentation.ps1",
+              "'__CORALOGIX_WINDOWS_SERVICE_SCRIPT_BASE64__'": "coralogix-service-instrumentation.ps1",
+          }
+          for marker, filename in helpers.items():
+              if text.count(marker) != 1:
+                  raise SystemExit(f"Expected exactly one marker for {filename}")
+              payload = b64encode((source / filename).read_bytes()).decode("ascii")
+              text = text.replace(marker, f"'{payload}'")
+          Path("dist", installer.name).write_text(text, encoding="utf-8")
           PYTHON
           chmod +x dist/*.sh
           cd dist

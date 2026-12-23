@@ -18,6 +18,25 @@
 .PARAMETER Supervisor
     Install with OpAMP Supervisor mode (config is managed by the OpAMP server)
 
+.PARAMETER WindowsServiceInstrumentation
+    Enable or disable instrumentation for one WinSW service. Combine Enable
+    with -Supervisor to install a Collector with the loopback trace receiver.
+
+.PARAMETER WindowsServiceName
+    Exact service ID from the WinSW configuration.
+
+.PARAMETER WindowsServiceConfig
+    Path to the WinSW service XML.
+
+.PARAMETER WindowsServiceRuntime
+    Runtime used by the WinSW service.
+
+.PARAMETER WindowsServiceAgentPath
+    Absolute path to the runtime-specific OpenTelemetry agent package.
+
+.PARAMETER OTelServiceName
+    Optional telemetry service name. Defaults to the WinSW service name.
+
 .PARAMETER InstrumentIIS
     Automatically configure supported IIS application pools and rescan periodically. Requires -Supervisor.
 
@@ -161,6 +180,20 @@ param(
     [Parameter(ValueFromPipelineByPropertyName)]
     [switch]$DisablePackageUpgrades,
 
+    [ValidateSet('Enable', 'Disable')]
+    [string]$WindowsServiceInstrumentation,
+
+    [string]$WindowsServiceName,
+
+    [string]$WindowsServiceConfig,
+
+    [ValidateSet('Python', 'Java', 'DotNet', 'Node')]
+    [string]$WindowsServiceRuntime,
+
+    [string]$WindowsServiceAgentPath,
+
+    [string]$OTelServiceName,
+
     [switch]$InstrumentIIS,
 
     [string[]]$IISAppPools,
@@ -257,6 +290,8 @@ $IIS_SCRIPT_PATH = Join-Path $IIS_INSTALL_DIR $IIS_SCRIPT_NAME
 $IIS_POWERSHELL = "${env:SystemRoot}\System32\WindowsPowerShell\v1.0\powershell.exe"
 # The release build embeds the matching helper; local checkouts use the adjacent file.
 $IIS_SCRIPT_BASE64 = '__CORALOGIX_IIS_SCRIPT_BASE64__'
+$WINDOWS_SERVICE_SCRIPT_BASE64 = '__CORALOGIX_WINDOWS_SERVICE_SCRIPT_BASE64__'
+$WINDOWS_SERVICE_TRACE_MARKER = Join-Path $SUPERVISOR_DATA_DIR 'windows-service-traces.enabled'
 
 # Global variables
 $script:UserSetMemoryLimit = $false
@@ -318,6 +353,13 @@ Options:
                                     (not available with -Supervisor)
     -Supervisor                     Install with OpAMP Supervisor mode
                                     (config is managed by the OpAMP server)
+    -WindowsServiceInstrumentation <Enable|Disable>
+                                    Configure or roll back one WinSW service
+    -WindowsServiceName <id>        Exact Windows service ID from the WinSW XML
+    -WindowsServiceConfig <path>     Path to the WinSW service XML
+    -WindowsServiceRuntime <name>   Python, Java, DotNet or Node (Enable only)
+    -WindowsServiceAgentPath <path> Agent package for Java, DotNet or Node
+    -OTelServiceName <name>         Override the WinSW service name in telemetry
     -InstrumentIIS                  Configure supported IIS pools and rescan periodically
                                     (requires -Supervisor)
     -IISAppPools <names>             Restrict instrumentation to exact IIS pool names
@@ -689,7 +731,8 @@ function Test-Installed {
 function Get-EmptyCollectorConfig {
     param(
         [switch]$ReportsRawConfig,
-        [switch]$IISInstrumentation
+        [switch]$IISInstrumentation,
+        [switch]$WindowsServiceTraces
     )
 
     $rawConfigExtension = if ($ReportsRawConfig) {
@@ -703,7 +746,7 @@ function Get-EmptyCollectorConfig {
     $traceExporter = "nop"
     $iisReceiver = ""
     $iisExporter = ""
-    if ($IISInstrumentation) {
+    if ($IISInstrumentation -or $WindowsServiceTraces) {
         $traceReceiver = "otlp/iis"
         $traceExporter = "coralogix/iis"
         $iisReceiver = @'
@@ -753,6 +796,34 @@ service:
       receivers: [nop]
       exporters: [nop]
 "@
+}
+
+function Invoke-WindowsServiceInstrumentation {
+    $arguments = @{
+        Action = $WindowsServiceInstrumentation
+        ConfigPath = $WindowsServiceConfig
+        WindowsServiceName = $WindowsServiceName
+    }
+    if ($WindowsServiceInstrumentation -eq 'Enable') {
+        $arguments['Runtime'] = $WindowsServiceRuntime
+        if ($OTelServiceName) {
+            $arguments['OTelServiceName'] = $OTelServiceName
+        }
+        if ($WindowsServiceAgentPath) {
+            $arguments['AgentPath'] = $WindowsServiceAgentPath
+        }
+    }
+    if ($WINDOWS_SERVICE_SCRIPT_BASE64 -notlike '__CORALOGIX_*') {
+        $scriptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($WINDOWS_SERVICE_SCRIPT_BASE64))
+        & ([scriptblock]::Create($scriptText)) @arguments
+    }
+    else {
+        $helper = Join-Path $PSScriptRoot 'coralogix-service-instrumentation.ps1'
+        if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+            throw 'Use the packaged Windows installer or keep the Windows service helper alongside the installer.'
+        }
+        & $helper @arguments
+    }
 }
 
 function Install-IISInstrumentationFiles {
@@ -1427,7 +1498,9 @@ telemetry:
     else {
         $reportsRawConfig = [version](Normalize-Version -Version $CollectorVer) -ge [version]"0.161.0"
         $iisEnabled = $InstrumentIIS -or (Get-ScheduledTask -TaskName $IIS_TASK_NAME -TaskPath '\' -ErrorAction SilentlyContinue)
-        Get-EmptyCollectorConfig -ReportsRawConfig:$reportsRawConfig -IISInstrumentation:$iisEnabled |
+        $serviceTraces = $WindowsServiceInstrumentation -eq 'Enable' -or
+            [IO.File]::Exists($WINDOWS_SERVICE_TRACE_MARKER)
+        Get-EmptyCollectorConfig -ReportsRawConfig:$reportsRawConfig -IISInstrumentation:$iisEnabled -WindowsServiceTraces:$serviceTraces |
             Out-File -FilePath $SUPERVISOR_COLLECTOR_CONFIG_FILE -Encoding utf8 -Force
     }
 
@@ -2113,6 +2186,30 @@ function Main {
     Write-Log "Coralogix OpenTelemetry Collector Installer"
     Write-Log "============================================"
     
+    if ($WindowsServiceInstrumentation) {
+        if ($Uninstall -or $Purge -or ($InstrumentIIS -and -not $Supervisor) -or
+            ($WindowsServiceInstrumentation -eq 'Disable' -and $Supervisor)) {
+            throw 'Run WinSW rollback separately from Collector installation or uninstallation.'
+        }
+        if ([string]::IsNullOrWhiteSpace($WindowsServiceName) -or
+            [string]::IsNullOrWhiteSpace($WindowsServiceConfig) -or
+            -not (Test-Path -LiteralPath $WindowsServiceConfig -PathType Leaf)) {
+            throw 'Specify -WindowsServiceName and -WindowsServiceConfig pointing to the existing WinSW XML.'
+        }
+        if ($WindowsServiceInstrumentation -eq 'Enable' -and (-not $WindowsServiceRuntime -or
+            ($WindowsServiceRuntime -ne 'Python' -and -not $WindowsServiceAgentPath))) {
+            throw 'Specify the service runtime and its agent path. Python uses the agent in its virtual environment.'
+        }
+        if (-not $Supervisor) {
+            Test-Administrator
+            Invoke-WindowsServiceInstrumentation
+            return
+        }
+    }
+    elseif ($WindowsServiceName -or $WindowsServiceConfig -or $WindowsServiceRuntime -or $WindowsServiceAgentPath -or $OTelServiceName) {
+        throw 'Service instrumentation arguments require -WindowsServiceInstrumentation.'
+    }
+
     if ($Uninstall) {
         Uninstall-Main
         return
@@ -2347,6 +2444,12 @@ function Main {
             Install-Supervisor -SupervisorVer $supervisorVer -CollectorVer $collectorVer -Arch $arch -MsiPath $SupervisorMsi
             if ($InstrumentIIS) {
                 Register-IISInstrumentationTask -RestrictPools:$restrictIISPools
+            }
+            if ($WindowsServiceInstrumentation -eq 'Enable') {
+                if (-not $SupervisorCollectorBaseConfig) {
+                    [IO.File]::WriteAllText($WINDOWS_SERVICE_TRACE_MARKER, '')
+                }
+                Invoke-WindowsServiceInstrumentation
             }
         }
         catch {

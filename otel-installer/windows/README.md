@@ -175,6 +175,8 @@ For a targeted pilot, add `-IISAppPools 'Checkout'`. Pass several exact pool nam
 
 The installer starts the **Coralogix IIS Instrumentation** scheduled task as SYSTEM and scans every five minutes by default. Use `-IISScanIntervalMinutes` to change the interval. The task configures dedicated pools for framework-dependent, in-process ASP.NET Core apps running on x64 .NET 10. It skips shared pools, unsupported applications and existing instrumentation. By default, a running worker defers activation until a scan finds the pool idle. Use `-RecycleNewIISPools` to allow recycling newly configured running pools. If a managed pool becomes ineligible, the task removes its own matching settings so new workers do not inherit them. IIS may recycle a worker when configuration changes.
 
+Classic ASP.NET on .NET Framework 4.8 or 4.8.1 can be targeted with `-IISAppPools`. Use a dedicated x64 Integrated app pool with CLR v4.0. Prepare the matching v1.20.0 OpenTelemetry .NET Framework assemblies in the Global Assembly Cache using the upstream installation module before enabling the pool. [OpenTelemetry .NET Framework assembly setup](https://opentelemetry.io/docs/zero-code/dotnet/troubleshooting/)
+
 The generated base config receives traces at `http://127.0.0.1:4318/v1/traces` and sends them to Coralogix under the `windows-iis` application. A custom base config takes precedence. Keep the local OTLP HTTP receiver and a trace pipeline to Coralogix when supplying a custom base or Fleet Management config. Pool identities need read and execute access to the instrumentation package under `%ProgramFiles%\Coralogix IIS Instrumentation`.
 
 The task checks the local OTLP receiver before activation. A managed pool means its startup configuration matches. Verify trace delivery and APM metrics with a request to the instrumented app. During uninstall, if a previous worker stays running, wait for it to exit or recycle just that pool, then retry uninstall. The installer keeps the package until the old worker has stopped.
@@ -188,21 +190,21 @@ Get-Content "$env:ProgramFiles\Coralogix IIS Instrumentation\state\latest-run.js
 
 ### Tracing for a WinSW Service
 
-Run `coralogix-service-instrumentation.ps1` from this directory to configure an existing WinSW service. Select the XML, name the service and specify its runtime. The service must launch the runtime executable directly. The service account needs access to the runtime and agent files.
+Use the Windows Collector installer to configure an existing WinSW service. Select the XML, name the service and specify its runtime. The service must launch the runtime executable directly. The service account needs access to the runtime and agent files.
 
-- **Python**. Use `-Runtime Python` and the virtual environment's `Scripts\python.exe`. Install `opentelemetry-distro`, `opentelemetry-exporter-otlp-proto-http` and the instrumentation package for the app's framework in that environment.
-- **Java**. Use `-Runtime Java` with `java.exe` or `javaw.exe`. Pass the OpenTelemetry Java agent JAR to `-AgentPath`.
-- **.NET**. Use `-Runtime DotNet` with x64 `dotnet.exe` and a framework-dependent application DLL. Pass the extracted Windows OpenTelemetry .NET auto-instrumentation directory to `-AgentPath`.
-- **Node.js**. Use `-Runtime Node` with `node.exe` and a CommonJS application. Install `@opentelemetry/auto-instrumentations-node` with the app and pass its `dist\register.cjs` to `-AgentPath`.
+- **Python**. Use `-WindowsServiceRuntime Python` and the virtual environment's `Scripts\python.exe`. Install `opentelemetry-distro`, `opentelemetry-exporter-otlp-proto-http` and the instrumentation package for the app's framework in that environment.
+- **Java**. Use `-WindowsServiceRuntime Java` with `java.exe` or `javaw.exe`. Pass the OpenTelemetry Java agent JAR to `-WindowsServiceAgentPath`.
+- **.NET**. Use `-WindowsServiceRuntime DotNet` with x64 `dotnet.exe` and a framework-dependent application DLL. Pass the extracted Windows OpenTelemetry .NET auto-instrumentation directory to `-WindowsServiceAgentPath`.
+- **Node.js**. Use `-WindowsServiceRuntime Node` with `node.exe` and a CommonJS application. Install `@opentelemetry/auto-instrumentations-node` with the app and pass its `dist\register.cjs` to `-WindowsServiceAgentPath`.
 
 ```powershell
-.\coralogix-service-instrumentation.ps1 -Action Enable -Runtime Python -ConfigPath 'C:\Services\Orders\Orders.xml' -WindowsServiceName 'Orders' -OTelServiceName 'orders-python'
+.\coralogix-otel-collector.ps1 -Supervisor -WindowsServiceInstrumentation Enable -WindowsServiceRuntime Python -WindowsServiceConfig 'C:\Services\Orders\Orders.xml' -WindowsServiceName 'Orders' -OTelServiceName 'orders-python'
 Restart-Service -Name 'Orders'
 ```
 
-The helper configures the selected WinSW XML and refuses conflicting startup settings that it detects. It sends traces over OTLP HTTP to `http://127.0.0.1:4318` by default. Use `-OtlpEndpoint` if the Collector is elsewhere. The receiving Collector must have an OTLP HTTP trace pipeline. HTTP calls in either direction between the service and an instrumented IIS app can share a trace when both HTTP libraries support instrumentation and the request carries W3C trace context.
+The installer configures the selected WinSW XML and refuses conflicting startup settings that it detects. The generated Collector configuration listens for OTLP HTTP traces at `http://127.0.0.1:4318`. Include the loopback receiver in any custom Collector configuration. Omit `-Supervisor` to configure another service against an existing local Collector without reinstalling it. HTTP calls in either direction between the service and an instrumented IIS app can share a trace when both HTTP libraries support instrumentation and the request carries W3C trace context.
 
-To roll back, run the helper with `-Action Disable` and the same XML path and Windows service name, then restart that service. The helper removes its matching settings and preserves separately edited values.
+To roll back, run the installer with `-WindowsServiceInstrumentation Disable` and the same XML path and Windows service name, then restart that service. The helper removes its matching settings and preserves separately edited values.
 
 ## Script Parameters
 
