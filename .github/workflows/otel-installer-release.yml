@@ -64,6 +64,7 @@ jobs:
           mkdir -p dist
           cp otel-installer/standalone/coralogix-otel-collector.sh dist/
           cp otel-installer/docker/docker-install.sh dist/
+          cp otel-installer/windows/coralogix-service-instrumentation.ps1 dist/
           python3 - <<'PYTHON'
           from base64 import b64encode
           from pathlib import Path
@@ -83,6 +84,7 @@ jobs:
           sha256sum coralogix-otel-collector.sh > coralogix-otel-collector.sh.sha256
           sha256sum docker-install.sh > docker-install.sh.sha256
           sha256sum coralogix-otel-collector.ps1 > coralogix-otel-collector.ps1.sha256
+          sha256sum coralogix-service-instrumentation.ps1 > coralogix-service-instrumentation.ps1.sha256
 
       - name: Create release
         if: steps.check.outputs.skip == 'false'
@@ -120,6 +122,7 @@ jobs:
           files: |
             dist/coralogix-otel-collector.sh
             dist/coralogix-otel-collector.ps1
+            dist/coralogix-service-instrumentation.ps1
             dist/docker-install.sh
             dist/*.sha256
           fail_on_unmatched_files: true

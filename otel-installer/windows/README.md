@@ -186,6 +186,24 @@ Get-ScheduledTaskInfo -TaskName 'Coralogix IIS Instrumentation'
 Get-Content "$env:ProgramFiles\Coralogix IIS Instrumentation\state\latest-run.json"
 ```
 
+### Tracing for a WinSW Service
+
+Run `coralogix-service-instrumentation.ps1` from this directory to configure an existing WinSW service. Select the XML, name the service and specify its runtime. The service must launch the runtime executable directly. The service account needs access to the runtime and agent files.
+
+- **Python**. Use `-Runtime Python` and the virtual environment's `Scripts\python.exe`. Install `opentelemetry-distro`, `opentelemetry-exporter-otlp-proto-http` and the instrumentation package for the app's framework in that environment.
+- **Java**. Use `-Runtime Java` with `java.exe` or `javaw.exe`. Pass the OpenTelemetry Java agent JAR to `-AgentPath`.
+- **.NET**. Use `-Runtime DotNet` with x64 `dotnet.exe` and a framework-dependent application DLL. Pass the extracted Windows OpenTelemetry .NET auto-instrumentation directory to `-AgentPath`.
+- **Node.js**. Use `-Runtime Node` with `node.exe` and a CommonJS application. Install `@opentelemetry/auto-instrumentations-node` with the app and pass its `dist\register.cjs` to `-AgentPath`.
+
+```powershell
+.\coralogix-service-instrumentation.ps1 -Action Enable -Runtime Python -ConfigPath 'C:\Services\Orders\Orders.xml' -WindowsServiceName 'Orders' -OTelServiceName 'orders-python'
+Restart-Service -Name 'Orders'
+```
+
+The helper configures the selected WinSW XML and refuses conflicting startup settings that it detects. It sends traces over OTLP HTTP to `http://127.0.0.1:4318` by default. Use `-OtlpEndpoint` if the Collector is elsewhere. The receiving Collector must have an OTLP HTTP trace pipeline. HTTP calls in either direction between the service and an instrumented IIS app can share a trace when both HTTP libraries support instrumentation and the request carries W3C trace context.
+
+To roll back, run the helper with `-Action Disable` and the same XML path and Windows service name, then restart that service. The helper removes its matching settings and preserves separately edited values.
+
 ## Script Parameters
 
 | Parameter                               | Description                                                      |

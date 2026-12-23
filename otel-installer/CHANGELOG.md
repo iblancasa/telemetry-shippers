@@ -4,6 +4,9 @@ All notable changes to the OTel Installer scripts will be documented in this fil
 
 ## [Unreleased]
 
+### Added
+- Added opt-in tracing for Python, Java, .NET and Node.js applications hosted by WinSW.
+
 ## [0.2.10] - 2026-12-18
 
 ### Added
